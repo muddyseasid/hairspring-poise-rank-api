@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hairspring-poise-rank"
+version = "0.1.0"
+description = "Mechanical watchmaking hairspring and balance-wheel poise screw ranking with invariant micro-batch gradient accumulation."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+hairspring-poise-rank = "hairspring_poise_rank.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

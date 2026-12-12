@@ -1,0 +1,42 @@
+{
+  "service": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "db_path": ":memory:"
+  },
+  "slicing": {
+    "shard_count": 4,
+    "min_amplitude_deg": 180.0,
+    "max_amplitude_deg": 330.0,
+    "min_beat_freq_vph": 14400.0,
+    "max_beat_freq_vph": 72000.0,
+    "padding_sku_prefix": "PAD_"
+  },
+  "normalization": {
+    "variance_floor": 1e-12,
+    "quantize_decimals": 12
+  },
+  "ranking": {
+    "top_k": 5,
+    "feature_weights": {
+      "inertia_z": -0.25,
+      "amplitude_z": 0.40,
+      "rate_delta_z": -0.65,
+      "vertical_delta_z": -0.50,
+      "lift_angle_z": 0.15
+    }
+  },
+  "optimizer": {
+    "learning_rate": 0.05,
+    "l1_penalty": 0.004,
+    "l2_penalty": 0.015,
+    "bench_decay": 0.96,
+    "grad_norm_clip": 2.5
+  },
+  "drift_gate": {
+    "max_beat_error_ms": 0.85,
+    "quarantine_sigma": 3.0,
+    "drift_alert_threshold": 0.35,
+    "temperature": 1.0
+  }
+}
