@@ -8,7 +8,10 @@ from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 from typing import Mapping, Sequence
 
-from hairspring_poise_rank.balance_cand_slice.contracts import CandidateKey
+from hairspring_poise_rank.balance_cand_slice.contracts import (
+    BalanceCandidate,
+    CandidateKey,
+)
 from hairspring_poise_rank.balance_cand_slice.service import canonical_key
 from hairspring_poise_rank.escapement_sum.contracts import (
     RankedPoiseScrew,
@@ -260,3 +263,46 @@ class EscapementSumService:
         """Clear all accumulated rational state for a caliber."""
         self._accumulators.pop(caliber_ref, None)
         self._item_features.pop(caliber_ref, None)
+
+    def export_persistent_standardized(
+        self,
+        caliber_ref: str,
+    ) -> list[StandardizedCandidate]:
+        """Reconstruct read-only standardized records for all persisted items.
+
+        Used by read-only recompute audits to replay the production reducer's
+        cross-batch history without reaching into private state from outside the
+        module. The returned objects are freshly built; the accumulator itself is
+        not mutated.
+        """
+        if caliber_ref not in self._accumulators:
+            return []
+        feat_store = self._item_features.get(caliber_ref, {})
+        acc = self._accumulators[caliber_ref]
+        rebuilt: list[StandardizedCandidate] = []
+        for key in sorted(acc.item_scores.keys()):
+            (ref_caliber, poise_sku, bench_seq) = key
+            features = feat_store.get(key, {})
+            # The reducer retains z-features but not the raw candidate; a minimal
+            # carrier keeps the canonical key and the stored exact features intact.
+            carrier = BalanceCandidate(
+                caliber_ref=ref_caliber,
+                poise_sku=poise_sku,
+                bench_seq=bench_seq,
+                bench_ts=0.0,
+                inertia_mg_mm2=0.0,
+                amplitude_deg=0.0,
+                rate_delta_s_day=0.0,
+                vertical_delta_s_day=0.0,
+                lift_angle_deg=1.0,
+                beat_freq_vph=28800.0,
+                beat_error_ms=acc.item_beat_errors.get(key, 0.0),
+            )
+            rebuilt.append(
+                StandardizedCandidate(
+                    candidate=carrier,
+                    z_features=dict(features),
+                    epoch=acc.item_epochs.get(key, 0),
+                )
+            )
+        return rebuilt

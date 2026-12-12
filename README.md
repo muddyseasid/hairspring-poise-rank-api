@@ -50,7 +50,9 @@ When running `serve`, the service exposes JSON endpoints via Python's `Threading
 - `POST /api/v1/poise/recommend`: Submit a poise-screw candidate batch with optional `batch_key`, `expected_epoch`, and `cutoff_ts`; returns deterministic Top-K recommendations, updated weights, drift status, and commit metadata.
 - `GET /api/v1/poise/ledger?caliber_ref=CAL-3235`: Inspect active epoch, committed batches, and retracted screw records.
 - `POST /api/v1/poise/rollback`: Roll back a caliber to `target_epoch`, atomically fencing normalization, rational accumulators, gradient buffers, and beat-error gate state.
-- `POST /api/v1/poise/parity`: Run an on-demand six-mode equivalence audit over a submitted candidate set.
+- `POST /api/v1/poise/parity`: Run an on-demand six-mode equivalence audit over a submitted candidate set, anchored at the caliber's current in-use weights on throwaway services (the ledger is never mutated).
+- `POST /api/v1/poise/recompute`: Read-only recompute from the in-use weights. Runs a full-batch pass and a streaming micro-batch pass and certifies `batched_matches_full` (identical Top-K, digest, score sum, and updated weights), replaying the committed persistent history by default; reports `tracemalloc` peak memory (a 1000-candidate recompute stays under 8 MiB).
+- `POST /api/v1/poise/release-verdict`: Read-only ruling on whether a historical commit `batch_key` receipt may still gate assembly release. It is release-eligible only while it is the committed, non-rolled-back caliber head whose stored weights equal the in-use weights; otherwise it stays valid for read-only traceability (ledger lookup, parity audit, recompute, retraction) but is fenced from release.
 
 ## Configuration & Phase-2 Roadmap
 

@@ -6,7 +6,7 @@ import math
 import random
 import time
 import tracemalloc
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from hairspring_poise_rank.balance_cand_slice.contracts import BalanceCandidate, SliceConfig
 from hairspring_poise_rank.balance_cand_slice.service import BalanceCandSliceService
@@ -16,13 +16,14 @@ from hairspring_poise_rank.caliber_wal_db.contracts import CommitRequest, EpochC
 from hairspring_poise_rank.caliber_wal_db.service import CaliberWalDbService
 from hairspring_poise_rank.escapement_sum.contracts import ScoringConfig
 from hairspring_poise_rank.escapement_sum.service import EscapementSumService
-from hairspring_poise_rank.isochron_norm.contracts import NormConfig
+from hairspring_poise_rank.isochron_norm.contracts import NormConfig, StandardizedCandidate
 from hairspring_poise_rank.isochron_norm.service import IsochronNormService
 from hairspring_poise_rank.poise_parity_audit.contracts import (
     BenchmarkReport,
     FaultReplayReport,
     ModeExecutionSnapshot,
     ParityAuditReport,
+    ReadonlyRecomputeReport,
 )
 from hairspring_poise_rank.poise_rank_accum.contracts import AccumConfig, StaleEpochError
 from hairspring_poise_rank.poise_rank_accum.service import PoiseRankAccumService
@@ -94,9 +95,23 @@ class PoiseParityAuditService:
     def _run_mode(
         self, mode: str, raw_candidates: Sequence[BalanceCandidate], caliber_ref: str,
         cutoff_ts: float | None, micro_batch_size: int = 3,
+        weight_baseline: Mapping[str, float] | None = None,
     ) -> ModeExecutionSnapshot:
+        accum_cfg = self._accum_cfg
+        if weight_baseline is not None:
+            # Anchor the throwaway accumulator at the in-use production weights so
+            # the audit recomputes what the live engine would, not the epoch-0 seed.
+            accum_cfg = AccumConfig(
+                learning_rate=self._accum_cfg.learning_rate,
+                l1_penalty=self._accum_cfg.l1_penalty,
+                l2_penalty=self._accum_cfg.l2_penalty,
+                bench_decay=self._accum_cfg.bench_decay,
+                grad_norm_clip=self._accum_cfg.grad_norm_clip,
+                quantize_decimals=self._accum_cfg.quantize_decimals,
+                initial_weights=dict(weight_baseline),
+            )
         slicer, normalizer = BalanceCandSliceService(self._slice_cfg), IsochronNormService(self._norm_cfg)
-        reducer, accum = EscapementSumService(self._score_cfg), PoiseRankAccumService(self._accum_cfg)
+        reducer, accum = EscapementSumService(self._score_cfg), PoiseRankAccumService(accum_cfg)
 
         mode_input = list(raw_candidates)
         if mode == "shuffled":
@@ -138,10 +153,20 @@ class PoiseParityAuditService:
     def audit_six_modes(
         self, candidates: Sequence[BalanceCandidate], caliber_ref: str = "CAL-3235",
         cutoff_ts: float | None = None, micro_batch_size: int = 3,
+        weight_baseline: Mapping[str, float] | None = None,
     ) -> ParityAuditReport:
-        """Execute all six layouts and verify bit-for-bit ranking & weight parity."""
+        """Execute all six layouts and verify bit-for-bit ranking & weight parity.
+
+        When ``weight_baseline`` (the production in-use weights) is supplied, every
+        mode recomputes from that shared baseline so the audit speaks for the live
+        engine instead of the epoch-0 seed weights. All services are throwaway, so
+        no production state is touched.
+        """
         modes = ("full", "single", "micro", "shuffled", "sharded", "padded")
-        snaps = [self._run_mode(m, candidates, caliber_ref, cutoff_ts, micro_batch_size) for m in modes]
+        snaps = [
+            self._run_mode(m, candidates, caliber_ref, cutoff_ts, micro_batch_size, weight_baseline)
+            for m in modes
+        ]
         base = snaps[0]
         mismatches = [
             s.mode for s in snaps[1:]
@@ -149,6 +174,143 @@ class PoiseParityAuditService:
             != (base.digest, base.score_sum_str, base.top_k_skus, base.top_k_scores, base.weights_str)
         ]
         return ParityAuditReport(caliber_ref, not mismatches, base.mode, tuple(mismatches), tuple(snaps))
+
+    def recompute_readonly(
+        self,
+        candidates: Sequence[BalanceCandidate],
+        live_weights: Mapping[str, float],
+        caliber_ref: str = "CAL-3235",
+        cutoff_ts: float | None = None,
+        micro_batch_size: int = 4,
+        top_k: int | None = None,
+        active_epoch: int = 0,
+        prior_records: Sequence[StandardizedCandidate] = (),
+    ) -> ReadonlyRecomputeReport:
+        """Recompute rankings under in-use weights without mutating any live state.
+
+        Two throwaway runs share the same ``live_weights`` baseline and the
+        caliber's ``active_epoch`` (so bench-step decay matches production): a
+        single full batch and a streaming pass chunked into micro-batches. When
+        ``prior_records`` is supplied, both runs preload the same already-committed
+        history first, reproducing the production reducer's persistent accumulator
+        semantics; without it, the recompute scores only the submitted candidates.
+        The report certifies both runs produce identical Top-K SKUs, exact rational
+        digest, and post-step weights, and records the tracemalloc peak so callers
+        can enforce the bounded-memory guard. The authoritative ledger is never
+        written.
+        """
+        if active_epoch < 0:
+            raise ValueError("active_epoch must be non-negative")
+        baseline = dict(live_weights)
+        accum_cfg = AccumConfig(
+            learning_rate=self._accum_cfg.learning_rate,
+            l1_penalty=self._accum_cfg.l1_penalty,
+            l2_penalty=self._accum_cfg.l2_penalty,
+            bench_decay=self._accum_cfg.bench_decay,
+            grad_norm_clip=self._accum_cfg.grad_norm_clip,
+            quantize_decimals=self._accum_cfg.quantize_decimals,
+            initial_weights=baseline,
+        )
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        tracemalloc.reset_peak()
+        try:
+            slicer = BalanceCandSliceService(self._slice_cfg)
+            outcome = slicer.slice_candidates(
+                candidates, caliber_ref=caliber_ref, cutoff_ts=cutoff_ts
+            )
+            normalizer = IsochronNormService(self._norm_cfg)
+            norm_res = normalizer.normalize(
+                outcome.candidates, caliber_ref=caliber_ref, epoch=active_epoch
+            )
+            records = list(norm_res.records)
+
+            # Full-batch reference pass.
+            full_red = EscapementSumService(self._score_cfg)
+            full_acc = self._seed_accum(accum_cfg, caliber_ref, active_epoch)
+            base_w = full_acc.current_weights(caliber_ref)
+            if prior_records:
+                # Replay already-committed history so the readout reflects the same
+                # persistent accumulator the production reducer carries forward.
+                full_red.absorb_records(caliber_ref, list(prior_records), weights=base_w, epoch=0)
+            full_report = full_red.absorb_records(
+                caliber_ref, records, weights=base_w, epoch=active_epoch + 1
+            )
+            full_step = self._commit_full(caliber_ref, full_acc, records, active_epoch)
+
+            # Streaming micro-batch pass from the identical baseline. Both the
+            # preloaded history and every chunk are absorbed into the SAME persistent
+            # accumulator (mirroring the production reducer), split only at the
+            # gradient-staging boundary that defines micro-batches.
+            stream_red = EscapementSumService(self._score_cfg)
+            stream_acc = self._seed_accum(accum_cfg, caliber_ref, active_epoch)
+            stream_w = stream_acc.current_weights(caliber_ref)
+            if prior_records:
+                stream_red.absorb_records(
+                    caliber_ref, list(prior_records), weights=stream_w, epoch=0
+                )
+            chunk_size = max(1, micro_batch_size)
+            for start in range(0, len(records), chunk_size):
+                chunk = records[start : start + chunk_size]
+                stream_red.absorb_records(
+                    caliber_ref, chunk, weights=stream_w, epoch=active_epoch + 1
+                )
+                stream_acc.stage_micro_batch(caliber_ref, chunk, epoch=active_epoch)
+            stream_report = stream_red.current_report(caliber_ref, top_k=top_k)
+            stream_step = stream_acc.commit_staged(caliber_ref, epoch=active_epoch)
+        finally:
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            if not was_tracing:
+                tracemalloc.stop()
+
+        full_top = tuple(item.poise_sku for item in full_report.top_k)
+        stream_top = tuple(item.poise_sku for item in stream_report.top_k)
+        matches = (
+            full_top == stream_top
+            and full_report.digest == stream_report.digest
+            and full_report.score_sum_str == stream_report.score_sum_str
+            and full_step.weights_str == stream_step.weights_str
+        )
+        return ReadonlyRecomputeReport(
+            caliber_ref=caliber_ref,
+            accepted_count=outcome.stats.accepted,
+            read_only=True,
+            baseline_weights={k: float(v) for k, v in baseline.items()},
+            full_top_k_skus=full_top,
+            full_digest=full_report.digest,
+            full_score_sum_str=full_report.score_sum_str,
+            full_updated_weights=dict(full_step.weights_float),
+            batched_top_k_skus=stream_top,
+            batched_digest=stream_report.digest,
+            batched_updated_weights=dict(stream_step.weights_float),
+            batched_matches_full=matches,
+            peak_memory_kib=round(peak_bytes / 1024.0, 2),
+        )
+
+    def _seed_accum(
+        self,
+        accum_cfg: AccumConfig,
+        caliber_ref: str,
+        active_epoch: int,
+    ) -> PoiseRankAccumService:
+        """Create a throwaway accumulator positioned at the production active epoch."""
+        accum = PoiseRankAccumService(accum_cfg)
+        if active_epoch > 0:
+            accum.rollback_and_wipe(caliber_ref, target_epoch=active_epoch)
+        return accum
+
+    def _commit_full(
+        self,
+        caliber_ref: str,
+        accum: PoiseRankAccumService,
+        records: Sequence,
+        active_epoch: int,
+    ):
+        """Stage every record as one logical batch and commit once."""
+        accum.stage_micro_batch(caliber_ref, records, epoch=active_epoch)
+        return accum.commit_staged(caliber_ref, epoch=active_epoch)
 
     def run_fault_replay(self, caliber_ref: str = "CAL-3235") -> FaultReplayReport:
         """Verify six-mode parity, exact late retraction, rollback fencing, and quarantine."""

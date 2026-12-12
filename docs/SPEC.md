@@ -54,3 +54,44 @@ Invariants:
 
 - `config/defaults.json` reserves optional sections for thermal compensation coefficients and pairwise margin thresholds.
 - `CaliberWalDbService.export_commit_log()` exposes ordered commit records suitable for future snapshot replication.
+
+## 5. Live-Weight Read-Only Recompute & Assembly Release Fencing
+
+### 5.1 Audit Anchored At In-Use Weights
+The six-mode parity audit and the read-only recompute run on throwaway services
+whose accumulator is seeded with the caliber's **current in-use weights** (not the
+epoch-0 seed) and positioned at the active epoch so bench-step decay matches
+production. They never call any mutating ledger or live-service method, so
+review/recompute cannot alter the official books: epoch state, live weights, and
+the commit set are byte-identical before and after a review.
+
+### 5.2 Batched-vs-Full Recompute Parity
+`PoiseParityAuditService.recompute_readonly()` executes two throwaway passes from
+the same live-weight baseline and active epoch: one full batch and one streaming
+pass split into arbitrary micro-batches. Both preload the same already-committed
+persistent history (when requested) so the readout reflects the production
+reducer's cross-batch accumulator. The two passes MUST yield identical Top-K
+`poise_sku` orderings, identical exact rational digests and score sums for the
+submitted candidate set, and identical post-step weights
+(`ReadonlyRecomputeReport.batched_matches_full == True`). Peak Python
+(`tracemalloc`) memory for a 1000-candidate recompute MUST stay under 8 MiB.
+
+### 5.3 Assembly Release Receipt Ruling
+`HairspringPoisePipeline.rule_on_assembly_release(caliber_ref, batch_key)` is a
+read-only ledger ruling. A commit receipt may gate assembly release only while it
+is simultaneously:
+1. present in the ledger with `status == 'committed'` (a `rolled_back` receipt is fenced), and
+2. the caliber head: `commit.epoch == current_epoch` (any newer commit fences older receipts), and
+3. weight-current: the receipt's stored weights equal the in-use accumulator weights.
+
+A fenced or unknown receipt remains valid for read-only uses — ledger lookup,
+parity audit, read-only recompute, and retraction traceability — but never for
+assembly release. After a weight update or rollback, the old receipt cannot
+release parts until a fresh recompute and commit produce a new head receipt.
+
+### 5.4 Concurrent Write Serialization
+`HairspringPoisePipeline` serializes its mutating paths
+(`recommend_batch`, `retract_screw`, `rollback_caliber`) behind a process-wide
+lock so concurrent tuning requests cannot advance the in-memory normalizer,
+reducer, accumulator, and gate out of step with the SQLite WAL ledger, which
+already serializes itself via `BEGIN IMMEDIATE`.

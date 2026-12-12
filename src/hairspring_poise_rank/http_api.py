@@ -38,7 +38,17 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {
         "method": "POST",
         "path": "/api/v1/poise/parity",
-        "summary": "Run six-mode execution parity audit",
+        "summary": "Run six-mode execution parity audit anchored at in-use weights",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/poise/recompute",
+        "summary": "Read-only live-weight recompute; verify batched results match full batch",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/poise/release-verdict",
+        "summary": "Rule whether a historical commit receipt may still gate assembly release",
     },
 ]
 
@@ -120,6 +130,38 @@ class PoiseApiRouter:
                     cutoff_ts=payload.get("cutoff_ts"),
                 )
                 return HTTPStatus.OK.value, report
+
+            if method == "POST" and path == "/api/v1/poise/recompute":
+                caliber = str(payload.get("caliber_ref", "CAL-3235"))
+                raw_cands = payload.get("candidates")
+                if not isinstance(raw_cands, list):
+                    return HTTPStatus.BAD_REQUEST.value, {
+                        "error": "Field 'candidates' must be a list"
+                    }
+                report = self._pipeline.recompute_readonly(
+                    raw_cands,
+                    caliber_ref=caliber,
+                    cutoff_ts=payload.get("cutoff_ts"),
+                    micro_batch_size=int(payload.get("micro_batch_size", 4)),
+                    top_k=payload.get("top_k"),
+                    include_persistent_history=bool(
+                        payload.get("include_persistent_history", True)
+                    ),
+                )
+                return HTTPStatus.OK.value, report
+
+            if method == "POST" and path == "/api/v1/poise/release-verdict":
+                caliber = str(payload.get("caliber_ref", "CAL-3235"))
+                batch_key = payload.get("batch_key")
+                if not batch_key:
+                    return HTTPStatus.BAD_REQUEST.value, {
+                        "error": "Field 'batch_key' is required"
+                    }
+                verdict = self._pipeline.rule_on_assembly_release(
+                    caliber_ref=caliber,
+                    batch_key=str(batch_key),
+                )
+                return HTTPStatus.OK.value, verdict
 
             return HTTPStatus.NOT_FOUND.value, {"error": f"Unknown route {method} {path}"}
 
